@@ -1,0 +1,32 @@
+name: Supabase keep-alive
+
+# Supabase free tier mem-pause project yang tidak ada aktivitas database selama 7 hari.
+# Workflow ini menjalankan satu query kecil ke tabel "transactions" dua kali seminggu.
+on:
+  schedule:
+    - cron: '0 2 * * 1,4' # Senin & Kamis 02:00 UTC (09:00 WIB)
+  workflow_dispatch: # bisa dijalankan manual dari tab Actions
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Query ringan ke Supabase
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          # Cukup anon key (bukan service_role): query tetap tercatat sebagai aktivitas walau hasilnya kosong karena RLS
+          SUPABASE_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_KEY" ]; then
+            echo "Secret SUPABASE_URL / SUPABASE_ANON_KEY belum diset di GitHub"; exit 1
+          fi
+          # Isi respons dibuang (-o /dev/null) supaya data transaksi tidak muncul di log Actions
+          status=$(curl -sS -o /dev/null -w "%{http_code}" --max-time 30 \
+            "$SUPABASE_URL/rest/v1/transactions?select=id&limit=1" \
+            -H "apikey: $SUPABASE_KEY" \
+            -H "Authorization: Bearer $SUPABASE_KEY")
+          echo "HTTP $status"
+          if [ "$status" -lt 200 ] || [ "$status" -ge 300 ]; then
+            echo "Ping Supabase gagal (project mungkin sedang pause atau secret salah)"; exit 1
+          fi
