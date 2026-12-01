@@ -3,7 +3,9 @@ const {
   updateTransactionStatus,
 } = require('../db/supabaseClient');
 const { appendToSheet } = require('../sheets/appendToSheet');
-const { logError } = require('./photoHandler');
+const { logError, formatRupiah } = require('./photoHandler');
+
+const CONFIRM_ACTIONS = ['confirm', 'confirm_printed', 'confirm_computed'];
 
 // Pesan pop-up (maks. 200 karakter, batas Telegram)
 const CALLBACK_ERROR_MESSAGES = {
@@ -16,7 +18,7 @@ const CALLBACK_ERROR_MESSAGES = {
 
 function classifyCallbackError(stage, action) {
   if (stage === 'sheets') return 'SHEETS_ERROR';
-  if (stage === 'db_update' && action === 'confirm') return 'PARTIAL_SAVE';
+  if (stage === 'db_update' && CONFIRM_ACTIONS.includes(action)) return 'PARTIAL_SAVE';
   if (stage === 'reply') return 'REPLY_ERROR';
   return 'DB_ERROR'; // db_read, atau db_update saat Batal
 }
@@ -29,7 +31,8 @@ function classifyCallbackError(stage, action) {
 async function handleCallback(bot, callbackQuery) {
   const chatId = callbackQuery.message.chat.id;
   const messageId = callbackQuery.message.message_id;
-  const data = callbackQuery.data; // format: "confirm:<id>" atau "cancel:<id>"
+  // format: "confirm:<id>", "confirm_printed:<id>", "confirm_computed:<id>", atau "cancel:<id>"
+  const data = callbackQuery.data;
 
   const [action, idStr] = data.split(':');
   const transactionId = Number(idStr);
@@ -45,20 +48,42 @@ async function handleCallback(bot, callbackQuery) {
       return;
     }
 
-    if (action === 'confirm') {
+    if (CONFIRM_ACTIONS.includes(action)) {
+      // Kalau total struk ≠ hitungan bot, user wajib memilih salah satu
+      if (action === 'confirm' && tx.validation_status === 'selisih') {
+        await bot.answerCallbackQuery(callbackQuery.id, {
+          text: 'Pilih dulu total yang benar: total struk atau hitungan bot.',
+          show_alert: true,
+        });
+        return;
+      }
+
+      let total = tx.total;
+      let validationStatus = tx.validation_status;
+      let choiceText = '';
+      if (action === 'confirm_printed') {
+        total = tx.printed_total;
+        validationStatus = 'selisih_pakai_struk';
+        choiceText = ` (pakai total struk ${formatRupiah(total)})`;
+      } else if (action === 'confirm_computed') {
+        total = tx.computed_total;
+        validationStatus = 'selisih_pakai_hitungan';
+        choiceText = ` (pakai hitungan bot ${formatRupiah(total)})`;
+      }
+
       stage = 'sheets';
-      await appendToSheet(tx);
+      await appendToSheet({ ...tx, total, validation_status: validationStatus });
       stage = 'db_update';
-      await updateTransactionStatus(transactionId, 'confirmed');
+      await updateTransactionStatus(transactionId, 'confirmed', {
+        total,
+        validation_status: validationStatus,
+      });
 
       stage = 'reply';
+      // Tanpa parse_mode: message.text sudah teks polos, dikirim ulang sebagai Markdown bisa gagal
       await bot.editMessageText(
-        `${callbackQuery.message.text}\n\n✅ *Tersimpan ke Google Sheets*`,
-        {
-          chat_id: chatId,
-          message_id: messageId,
-          parse_mode: 'Markdown',
-        }
+        `${callbackQuery.message.text}\n\n✅ Tersimpan ke Google Sheets${choiceText}`,
+        { chat_id: chatId, message_id: messageId }
       );
       await bot.answerCallbackQuery(callbackQuery.id, { text: 'Tersimpan ✅' });
     } else if (action === 'cancel') {
@@ -66,14 +91,10 @@ async function handleCallback(bot, callbackQuery) {
       await updateTransactionStatus(transactionId, 'cancelled');
 
       stage = 'reply';
-      await bot.editMessageText(
-        `${callbackQuery.message.text}\n\n❌ *Dibatalkan*`,
-        {
-          chat_id: chatId,
-          message_id: messageId,
-          parse_mode: 'Markdown',
-        }
-      );
+      await bot.editMessageText(`${callbackQuery.message.text}\n\n❌ Dibatalkan`, {
+        chat_id: chatId,
+        message_id: messageId,
+      });
       await bot.answerCallbackQuery(callbackQuery.id, { text: 'Dibatalkan' });
     }
   } catch (err) {

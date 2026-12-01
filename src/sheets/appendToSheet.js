@@ -164,18 +164,35 @@ async function appendToSheet(transaction) {
   items.forEach((item) => {
     const qty = item.qty ?? '';
     const price = item.price ?? '';
-    const jumlah =
-      typeof item.qty === 'number' && typeof item.price === 'number'
-        ? item.qty * item.price
-        : '';
-    rows.push([item.name || '', qty, price, jumlah]);
+    // Pakai jumlah baris yang tercetak di struk; data lama (tanpa line_total) dihitung dari qty × harga
+    let jumlah = '';
+    if (typeof item.line_total === 'number') jumlah = item.line_total;
+    else if (typeof item.qty === 'number' && typeof item.price === 'number') jumlah = item.qty * item.price;
+    const name = item.type === 'void' ? `${item.name || ''} (batal)` : item.name || '';
+    rows.push([item.type === 'item_discount' ? `   ${name}` : name, qty, price, jumlah]);
   });
 
   rows.push([]);
   rows.push(['Subtotal', '', '', transaction.subtotal ?? '']);
-  rows.push(['Diskon', '', '', transaction.discount ?? '']);
-  rows.push(['Pajak', '', '', transaction.tax ?? '']);
+  if (Array.isArray(transaction.adjustments)) {
+    transaction.adjustments.forEach((a) => rows.push([a.label || '', '', '', a.amount ?? '']));
+  } else {
+    // Data lama sebelum ada kolom adjustments
+    rows.push(['Diskon', '', '', transaction.discount ?? '']);
+    rows.push(['Pajak', '', '', transaction.tax ?? '']);
+  }
   rows.push(['Total', '', '', transaction.total ?? '']);
+
+  // Status lain sudah dijelaskan di validation_notes
+  const VALIDATION_LABELS = {
+    selisih_pakai_struk: 'Dipakai total struk (pilihan user)',
+    selisih_pakai_hitungan: 'Dipakai hitungan bot (pilihan user)',
+  };
+  const label = VALIDATION_LABELS[transaction.validation_status];
+  if (label || transaction.validation_notes) {
+    const detail = [label, transaction.validation_notes].filter(Boolean).join(' | ');
+    rows.push(['Catatan', detail.replace(/\n/g, ' | ')]);
+  }
 
   const endRow = startRow + rows.length - 1;
 

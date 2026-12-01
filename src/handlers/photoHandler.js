@@ -1,36 +1,95 @@
 const { extractReceipt } = require('../ai/extractReceipt');
 const { createPendingTransaction } = require('../db/supabaseClient');
+const { validateReceipt, rp } = require('../validation/validateReceipt');
 
 function formatRupiah(num) {
   if (num === null || num === undefined || num === '') return '-';
-  return 'Rp' + Number(num).toLocaleString('id-ID');
+  return rp(Number(num));
+}
+
+// Teks dari struk (nama toko/item) bisa berisi _ * ` [ yang merusak format Markdown Telegram
+function md(text) {
+  return String(text).replace(/([_*`[])/g, '\\$1');
+}
+
+function formatItemLine(item) {
+  const name = md(item.name);
+  if (item.type === 'item_discount') return `   ↳ ${name}: ${formatRupiah(item.line_total)}`;
+  if (item.type === 'void') return `• ${name} (batal): ${formatRupiah(item.line_total)}`;
+
+  const amount = formatRupiah(item.line_total ?? (item.qty != null && item.price != null ? item.qty * item.price : null));
+  if (item.qty != null && item.price != null) {
+    return `• ${name} — ${item.qty} × ${formatRupiah(item.price)} = ${amount}`;
+  }
+  if (item.qty != null) return `• ${name} (${item.qty}x) — ${amount}`;
+  return `• ${name} — ${amount}`;
 }
 
 function buildSummaryText(tx) {
   const lines = [];
-  lines.push(`🧾 *${tx.store_name || 'Toko tidak diketahui'}*`);
+  // Tidak ditebalkan: karakter _ * di dalam teks tebal tidak bisa di-escape di Markdown Telegram
+  lines.push(`🧾 ${md(tx.store_name || 'Toko tidak diketahui')}`);
   lines.push(`📅 ${tx.transaction_date || 'Tanggal tidak terbaca'}`);
   lines.push('');
 
   if (Array.isArray(tx.items) && tx.items.length > 0) {
-    tx.items.forEach((item) => {
-      const qty = item.qty ?? 1;
-      const price = formatRupiah(item.price);
-      lines.push(`• ${item.name} (${qty}x) — ${price}`);
-    });
+    tx.items.forEach((item) => lines.push(formatItemLine(item)));
   } else {
     lines.push('• (rincian item tidak terbaca)');
   }
 
   lines.push('');
   if (tx.subtotal !== null) lines.push(`Subtotal: ${formatRupiah(tx.subtotal)}`);
-  if (tx.discount !== null && tx.discount > 0) lines.push(`Diskon: -${formatRupiah(tx.discount)}`);
-  if (tx.tax !== null && tx.tax > 0) lines.push(`Pajak: +${formatRupiah(tx.tax)}`);
-  lines.push(`*Total: ${formatRupiah(tx.total)}*`);
+  (Array.isArray(tx.adjustments) ? tx.adjustments : []).forEach((a) => {
+    lines.push(`${md(a.label)}: ${a.amount > 0 ? '+' : ''}${formatRupiah(a.amount)}`);
+  });
+
+  if (tx.validation_status === 'selisih') {
+    lines.push(`*Total di struk: ${formatRupiah(tx.printed_total)}*`);
+    lines.push(`*Hitungan bot: ${formatRupiah(tx.computed_total)}*`);
+  } else if (tx.validation_status === 'total_dihitung_bot') {
+    lines.push(`*Total (hitungan bot): ${formatRupiah(tx.total)}*`);
+  } else {
+    lines.push(`*Total: ${formatRupiah(tx.total)}*`);
+  }
+
   lines.push('');
-  lines.push('Simpan transaksi ini ke Google Sheets?');
+  if (tx.validation_status === 'ok') lines.push('✅ Total cocok dengan rincian item.');
+  if (tx.validation_status === 'selisih') {
+    lines.push('⚠️ Total di struk tidak cocok dengan jumlah item. Cek struknya, lalu pilih total yang benar.');
+  }
+  if (tx.validation_status === 'total_dihitung_bot') {
+    lines.push('⚠️ Kalau fotonya terpotong, kirim ulang foto yang lengkap.');
+  }
+  if (tx.validation_notes) {
+    lines.push('📝 Catatan:');
+    tx.validation_notes.split('\n').forEach((n) => lines.push(`- ${md(n)}`));
+  }
+
+  lines.push('');
+  lines.push(
+    tx.validation_status === 'selisih'
+      ? 'Simpan dengan total yang mana?'
+      : 'Simpan transaksi ini ke Google Sheets?'
+  );
 
   return lines.join('\n');
+}
+
+function buildKeyboard(tx) {
+  if (tx.validation_status === 'selisih') {
+    return [
+      [{ text: `✅ Simpan total struk (${formatRupiah(tx.printed_total)})`, callback_data: `confirm_printed:${tx.id}` }],
+      [{ text: `✅ Simpan hitungan bot (${formatRupiah(tx.computed_total)})`, callback_data: `confirm_computed:${tx.id}` }],
+      [{ text: '❌ Batal', callback_data: `cancel:${tx.id}` }],
+    ];
+  }
+  return [
+    [
+      { text: '✅ Simpan', callback_data: `confirm:${tx.id}` },
+      { text: '❌ Batal', callback_data: `cancel:${tx.id}` },
+    ],
+  ];
 }
 
 // Sembunyikan bot token kalau sampai ikut di pesan error (mis. URL file Telegram)
@@ -101,9 +160,15 @@ async function handlePhoto(bot, msg) {
 
     stage = 'ai';
     const extracted = await extractReceipt(imageBuffer, 'image/jpeg');
+    const validation = validateReceipt(extracted);
+    if (validation.status === 'total_tidak_terbaca') {
+      const unreadable = new Error('Tidak ada nominal yang bisa dipakai untuk total');
+      unreadable.code = 'GEMINI_UNREADABLE';
+      throw unreadable;
+    }
 
     stage = 'db';
-    const savedRow = await createPendingTransaction(telegramUserId, extracted);
+    const savedRow = await createPendingTransaction(telegramUserId, extracted, validation);
 
     stage = 'reply';
     const summaryText = buildSummaryText(savedRow);
@@ -112,14 +177,7 @@ async function handlePhoto(bot, msg) {
 
     await bot.sendMessage(chatId, summaryText, {
       parse_mode: 'Markdown',
-      reply_markup: {
-        inline_keyboard: [
-          [
-            { text: '✅ Simpan', callback_data: `confirm:${savedRow.id}` },
-            { text: '❌ Batal', callback_data: `cancel:${savedRow.id}` },
-          ],
-        ],
-      },
+      reply_markup: { inline_keyboard: buildKeyboard(savedRow) },
     });
   } catch (err) {
     const type = classifyPhotoError(err, stage);
@@ -133,4 +191,4 @@ async function handlePhoto(bot, msg) {
   }
 }
 
-module.exports = { handlePhoto, logError };
+module.exports = { handlePhoto, logError, formatRupiah, buildSummaryText, buildKeyboard };

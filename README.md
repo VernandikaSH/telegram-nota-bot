@@ -108,8 +108,13 @@ Buat tabel `transactions` dengan kolom berikut (sesuaikan dengan schema yang dip
 | `telegram_user_id` | text |
 | `store_name` | text |
 | `transaction_date` | date |
-| `items` | jsonb |
-| `subtotal`, `discount`, `tax`, `total` | numeric |
+| `items` | jsonb (baris struk: `type` item / item_discount / void, `name`, `qty`, `price`, `line_total`) |
+| `subtotal`, `discount`, `tax`, `total` | numeric (`total` = total final yang dipakai) |
+| `adjustments` | jsonb, default `[]` (voucher, diskon, pajak, service, pembulatan di antara subtotal dan total) |
+| `printed_total` | numeric (total yang tercetak di struk, null kalau tidak terbaca) |
+| `computed_total` | numeric (total hasil hitungan bot) |
+| `validation_status` | text (`ok` / `selisih` / `selisih_pakai_struk` / `selisih_pakai_hitungan` / `total_dihitung_bot` / `tidak_bisa_dicek`) |
+| `validation_notes` | text |
 | `status` | text (`pending` / `confirmed` / `cancelled`) |
 | `created_at` | timestamptz, default `now()` |
 
@@ -128,6 +133,8 @@ npm start
 ```
 
 Buka Telegram → chat bot → `/start` → kirim foto struk. Mode polling tidak butuh domain publik.
+
+Tes perhitungan total (tanpa Gemini, Supabase, atau Telegram): `npm test`.
 
 Alternatif dengan Docker:
 

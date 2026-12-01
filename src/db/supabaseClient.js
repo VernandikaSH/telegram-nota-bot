@@ -12,10 +12,11 @@ const supabase = createClient(supabaseUrl, supabaseKey);
 /**
  * Simpan hasil ekstraksi struk sebagai transaksi baru dengan status "pending".
  * @param {string} telegramUserId
- * @param {object} extracted - hasil parsing dari Gemini
+ * @param {object} extracted - hasil parsing dari Gemini (extractReceipt)
+ * @param {object} validation - hasil validateReceipt
  * @returns {Promise<object>} row yang baru dibuat (termasuk id)
  */
-async function createPendingTransaction(telegramUserId, extracted) {
+async function createPendingTransaction(telegramUserId, extracted, validation) {
   const { data, error } = await supabase
     .from('transactions')
     .insert({
@@ -24,9 +25,15 @@ async function createPendingTransaction(telegramUserId, extracted) {
       transaction_date: extracted.transaction_date || null,
       items: extracted.items || [],
       subtotal: extracted.subtotal ?? null,
-      discount: extracted.discount ?? null,
-      tax: extracted.tax ?? null,
-      total: extracted.total ?? null,
+      adjustments: extracted.adjustments || [],
+      discount: validation.discount_total,
+      tax: validation.tax_total,
+      // total = total final yang dipakai; null kalau ada selisih dan user belum memilih
+      total: validation.final_total,
+      printed_total: validation.printed_total,
+      computed_total: validation.computed_total,
+      validation_status: validation.status,
+      validation_notes: validation.notes.length > 0 ? validation.notes.join('\n') : null,
       status: 'pending',
     })
     .select()
@@ -52,11 +59,12 @@ async function getTransactionById(id) {
 
 /**
  * Update status transaksi (confirmed / cancelled).
+ * @param {object} [extraFields] - kolom lain yang ikut diupdate, mis. { total, validation_status }
  */
-async function updateTransactionStatus(id, status) {
+async function updateTransactionStatus(id, status, extraFields = {}) {
   const { data, error } = await supabase
     .from('transactions')
-    .update({ status })
+    .update({ ...extraFields, status })
     .eq('id', id)
     .select()
     .single();
