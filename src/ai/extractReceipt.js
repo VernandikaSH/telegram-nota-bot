@@ -48,7 +48,14 @@ async function extractReceipt(imageBuffer, mimeType = 'image/jpeg') {
     },
   ]);
 
-  const rawText = result.response.text().trim();
+  let rawText;
+  try {
+    rawText = result.response.text().trim();
+  } catch (err) {
+    // Misal respons diblokir Gemini (safety) atau kosong → anggap foto tidak terbaca
+    err.code = 'GEMINI_UNREADABLE';
+    throw err;
+  }
 
   // Gemini kadang membungkus JSON dengan ```json ... ``` walau sudah diminta tidak.
   const cleaned = rawText
@@ -61,13 +68,15 @@ async function extractReceipt(imageBuffer, mimeType = 'image/jpeg') {
   try {
     parsed = JSON.parse(cleaned);
   } catch (err) {
-    throw new Error(
+    const parseErr = new Error(
       `Gagal parse hasil Gemini sebagai JSON. Raw output: ${rawText.slice(0, 500)}`
     );
+    parseErr.code = 'GEMINI_UNREADABLE';
+    throw parseErr;
   }
 
   // Normalisasi minimal supaya field yang hilang tidak bikin crash di tempat lain
-  return {
+  const normalized = {
     store_name: parsed.store_name ?? null,
     transaction_date: parsed.transaction_date ?? null,
     items: Array.isArray(parsed.items) ? parsed.items : [],
@@ -76,6 +85,15 @@ async function extractReceipt(imageBuffer, mimeType = 'image/jpeg') {
     tax: typeof parsed.tax === 'number' ? parsed.tax : null,
     total: typeof parsed.total === 'number' ? parsed.total : 0,
   };
+
+  // Hasil benar-benar kosong → kemungkinan bukan foto struk, jangan disimpan
+  if (!normalized.store_name && normalized.items.length === 0 && normalized.total === 0) {
+    const emptyErr = new Error('Hasil Gemini kosong (kemungkinan bukan foto struk)');
+    emptyErr.code = 'GEMINI_UNREADABLE';
+    throw emptyErr;
+  }
+
+  return normalized;
 }
 
 module.exports = { extractReceipt };
