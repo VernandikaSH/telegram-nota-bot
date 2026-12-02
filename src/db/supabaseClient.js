@@ -73,9 +73,66 @@ async function updateTransactionStatus(id, status, extraFields = {}) {
   return data;
 }
 
+/**
+ * Ubah kolom transaksi, HANYA kalau statusnya masih "pending".
+ * @returns {Promise<object|null>} row terbaru, atau null kalau transaksi sudah disimpan/dibatalkan
+ */
+async function updatePendingTransaction(id, fields) {
+  const { data, error } = await supabase
+    .from('transactions')
+    .update(fields)
+    .eq('id', id)
+    .eq('status', 'pending')
+    .select()
+    .maybeSingle();
+
+  if (error) throw error;
+  return data;
+}
+
+// ===== Sesi edit: "user X sedang mengedit field Y di transaksi Z" =====
+
+/**
+ * Mulai (atau timpa) sesi edit milik user. Satu user hanya punya satu sesi aktif.
+ * @param {number} summaryMessageId - pesan ringkasan yang tombolnya ditekan, supaya nanti bisa dirapikan
+ */
+async function startEditSession(telegramUserId, transactionId, field, summaryMessageId) {
+  const { error } = await supabase.from('edit_sessions').upsert({
+    telegram_user_id: String(telegramUserId),
+    transaction_id: transactionId,
+    field,
+    summary_message_id: summaryMessageId,
+    created_at: new Date().toISOString(),
+  });
+  if (error) throw error;
+}
+
+/** @returns {Promise<object|null>} sesi aktif, atau null kalau user tidak sedang mengedit */
+async function getEditSession(telegramUserId) {
+  const { data, error } = await supabase
+    .from('edit_sessions')
+    .select('*')
+    .eq('telegram_user_id', String(telegramUserId))
+    .maybeSingle();
+  if (error) throw error;
+  return data;
+}
+
+async function clearEditSession(telegramUserId) {
+  const { error } = await supabase
+    .from('edit_sessions')
+    .delete()
+    .eq('telegram_user_id', String(telegramUserId));
+  if (error) throw error;
+}
+
 module.exports = {
   supabase,
   createPendingTransaction,
   getTransactionById,
   updateTransactionStatus,
+  updatePendingTransaction,
+  startEditSession,
+  getEditSession,
+  clearEditSession,
 };

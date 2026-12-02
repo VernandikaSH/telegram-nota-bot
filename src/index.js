@@ -5,6 +5,7 @@ const TelegramBot = require('node-telegram-bot-api');
 
 const { handlePhoto } = require('./handlers/photoHandler');
 const { handleCallback } = require('./handlers/callbackHandler');
+const { handleEditReply } = require('./handlers/editHandler');
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const WEBHOOK_URL = process.env.WEBHOOK_URL; // kosongkan untuk mode polling (lokal)
@@ -57,6 +58,12 @@ bot.on('photo', (msg) => {
 
 bot.on('callback_query', (callbackQuery) => {
   handleCallback(bot, callbackQuery);
+});
+
+// Teks biasa = jawaban untuk sesi edit (kalau ada). Perintah "/..." ditangani handler lain.
+bot.on('text', (msg) => {
+  if (msg.text.startsWith('/')) return;
+  handleEditReply(bot, msg);
 });
 
 bot.onText(/\/start/, (msg) => {

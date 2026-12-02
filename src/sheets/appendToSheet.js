@@ -15,6 +15,15 @@ function getAuth() {
   });
 }
 
+/**
+ * Teks ketikan user ditulis dengan USER_ENTERED, jadi "=..." akan dijalankan sebagai rumus.
+ * Awalan ' membuat Sheets menyimpannya sebagai teks biasa (tanda ' tidak tampil di sel).
+ */
+function asText(value) {
+  const s = String(value ?? '');
+  return /^[=+\-@]/.test(s) ? `'${s}` : s;
+}
+
 const DETAIL_SHEET_NAME = process.env.SHEET_NAME || 'Sheet1';
 const SUMMARY_SHEET_NAME = process.env.SUMMARY_SHEET_NAME || 'Ringkasan';
 const SUMMARY_HEADER = ['ID Transaksi', 'Tanggal', 'Nama Toko', 'Total'];
@@ -106,15 +115,27 @@ async function addSeparatorBorder(sheets, spreadsheetId, sheetId, lastRow1Indexe
 }
 
 /**
+ * Rumus yang menampilkan isi satu sel di sheet detail; sel kosong tetap tampil kosong (bukan 0).
+ * Nama sheet diberi kutip ('...') supaya aman walau mengandung spasi.
+ */
+function cellRef(sheetName, cell) {
+  const ref = `'${sheetName.replace(/'/g, "''")}'!${cell}`;
+  return `=IF(${ref}="","",${ref})`;
+}
+
+/**
  * Tambahkan satu baris ringkasan ke sheet "Ringkasan", dengan kolom ID Transaksi
  * berupa hyperlink yang lompat ke awal blok transaksi tersebut di sheet detail.
+ * Tanggal, toko, dan total berupa RUMUS yang merujuk ke blok detail, jadi kalau blok detail
+ * diedit manual, Ringkasan ikut berubah.
  */
-async function appendSummaryRow(sheets, spreadsheetId, detailSheetId, transaction, detailStartRow) {
-  const summarySheetId = await ensureSheetExists(sheets, spreadsheetId, SUMMARY_SHEET_NAME, SUMMARY_HEADER);
+async function appendSummaryRow(sheets, spreadsheetId, detailSheetId, transaction, detail) {
+  await ensureSheetExists(sheets, spreadsheetId, SUMMARY_SHEET_NAME, SUMMARY_HEADER);
   const usedRowCount = await getUsedRowCount(sheets, spreadsheetId, SUMMARY_SHEET_NAME);
   const targetRow = usedRowCount === 0 ? 2 : usedRowCount + 1; // baris 1 selalu header
 
-  const hyperlinkFormula = `=HYPERLINK("#gid=${detailSheetId}&range=A${detailStartRow}", ${transaction.id})`;
+  const { sheetName, startRow, totalRow } = detail;
+  const hyperlinkFormula = `=HYPERLINK("#gid=${detailSheetId}&range=A${startRow}", ${transaction.id})`;
 
   await sheets.spreadsheets.values.update({
     spreadsheetId,
@@ -123,9 +144,9 @@ async function appendSummaryRow(sheets, spreadsheetId, detailSheetId, transactio
     requestBody: {
       values: [[
         hyperlinkFormula,
-        transaction.transaction_date || '',
-        transaction.store_name || '',
-        transaction.total ?? '',
+        cellRef(sheetName, `B${startRow + 1}`), // baris "Tanggal"
+        cellRef(sheetName, `B${startRow + 2}`), // baris "Nama Toko"
+        cellRef(sheetName, `D${totalRow}`), // baris "Total"
       ]],
     },
   });
@@ -157,7 +178,7 @@ async function appendToSheet(transaction) {
   const rows = [];
   rows.push(['ID Transaksi', transaction.id]);
   rows.push(['Tanggal', transaction.transaction_date || '']);
-  rows.push(['Nama Toko', transaction.store_name || '']);
+  rows.push(['Nama Toko', asText(transaction.store_name)]);
   rows.push([]);
   rows.push(['Nama Item', 'Qty', 'Harga Satuan', 'Jumlah']);
 
@@ -182,16 +203,21 @@ async function appendToSheet(transaction) {
     rows.push(['Pajak', '', '', transaction.tax ?? '']);
   }
   rows.push(['Total', '', '', transaction.total ?? '']);
+  const totalRow = startRow + rows.length - 1; // dirujuk rumus di sheet Ringkasan
 
   // Status lain sudah dijelaskan di validation_notes
   const VALIDATION_LABELS = {
     selisih_pakai_struk: 'Dipakai total struk (pilihan user)',
     selisih_pakai_hitungan: 'Dipakai hitungan bot (pilihan user)',
+    diedit_user: 'Total diisi manual (oleh user)',
   };
   const label = VALIDATION_LABELS[transaction.validation_status];
   if (label || transaction.validation_notes) {
     const detail = [label, transaction.validation_notes].filter(Boolean).join(' | ');
     rows.push(['Catatan', detail.replace(/\n/g, ' | ')]);
+  }
+  if (transaction.user_note) {
+    rows.push(['Catatan Anda', asText(transaction.user_note.replace(/\n/g, ' | '))]);
   }
 
   const endRow = startRow + rows.length - 1;
@@ -205,7 +231,9 @@ async function appendToSheet(transaction) {
 
   await addSeparatorBorder(sheets, spreadsheetId, detailSheetId, endRow);
 
-  await appendSummaryRow(sheets, spreadsheetId, detailSheetId, transaction, startRow);
+  await appendSummaryRow(sheets, spreadsheetId, detailSheetId, transaction, { sheetName, startRow, totalRow });
+
+  return { startRow };
 }
 
-module.exports = { appendToSheet };
+module.exports = { appendToSheet, asText, cellRef };

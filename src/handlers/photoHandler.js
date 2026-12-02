@@ -49,6 +49,8 @@ function buildSummaryText(tx) {
     lines.push(`*Hitungan bot: ${formatRupiah(tx.computed_total)}*`);
   } else if (tx.validation_status === 'total_dihitung_bot') {
     lines.push(`*Total (hitungan bot): ${formatRupiah(tx.total)}*`);
+  } else if (tx.validation_status === 'diedit_user') {
+    lines.push(`*Total (diisi manual): ${formatRupiah(tx.total)}*`);
   } else {
     lines.push(`*Total: ${formatRupiah(tx.total)}*`);
   }
@@ -61,10 +63,12 @@ function buildSummaryText(tx) {
   if (tx.validation_status === 'total_dihitung_bot') {
     lines.push('⚠️ Kalau fotonya terpotong, kirim ulang foto yang lengkap.');
   }
+  if (tx.validation_status === 'diedit_user') lines.push('✏️ Total diisi manual.');
   if (tx.validation_notes) {
     lines.push('📝 Catatan:');
     tx.validation_notes.split('\n').forEach((n) => lines.push(`- ${md(n)}`));
   }
+  if (tx.user_note) lines.push(`🗒️ Catatan Anda: ${md(tx.user_note)}`);
 
   lines.push('');
   lines.push(
@@ -81,6 +85,7 @@ function buildKeyboard(tx) {
     return [
       [{ text: `✅ Simpan total struk (${formatRupiah(tx.printed_total)})`, callback_data: `confirm_printed:${tx.id}` }],
       [{ text: `✅ Simpan hitungan bot (${formatRupiah(tx.computed_total)})`, callback_data: `confirm_computed:${tx.id}` }],
+      [{ text: '✏️ Edit / isi total sendiri', callback_data: `edit:${tx.id}` }],
       [{ text: '❌ Batal', callback_data: `cancel:${tx.id}` }],
     ];
   }
@@ -89,6 +94,7 @@ function buildKeyboard(tx) {
       { text: '✅ Simpan', callback_data: `confirm:${tx.id}` },
       { text: '❌ Batal', callback_data: `cancel:${tx.id}` },
     ],
+    [{ text: '✏️ Edit', callback_data: `edit:${tx.id}` }],
   ];
 }
 
