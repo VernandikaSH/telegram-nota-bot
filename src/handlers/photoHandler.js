@@ -13,7 +13,7 @@ function md(text) {
 }
 
 function formatItemLine(item) {
-  const name = md(item.name);
+  const name = md(item.name) + (item.added_by_user ? ' (tambahan)' : '');
   if (item.type === 'item_discount') return `   ↳ ${name}: ${formatRupiah(item.line_total)}`;
   if (item.type === 'void') return `• ${name} (batal): ${formatRupiah(item.line_total)}`;
 

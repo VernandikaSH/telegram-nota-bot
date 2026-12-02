@@ -1,9 +1,12 @@
 const {
+  getTransactionById,
   updatePendingTransaction,
   getEditSession,
   clearEditSession,
 } = require('../db/supabaseClient');
 const { buildSummaryText, buildKeyboard, logError, formatRupiah } = require('./photoHandler');
+const { parseRupiah, parseDate } = require('../validation/parseInput');
+const { isItemField, applyItemEdit } = require('./itemEditHandler');
 
 const MAX_STORE_NAME = 100;
 const MAX_NOTE = 500;
@@ -36,43 +39,13 @@ function buildEditMenuKeyboard(txId) {
   return [
     [btn('store_name'), btn('transaction_date')],
     [btn('total'), btn('user_note')],
+    [{ text: '🧾 Item', callback_data: `edit_items:${txId}:0` }],
     [{ text: '↩️ Kembali', callback_data: `edit_back:${txId}` }],
   ];
 }
 
 function promptText(field, tx) {
   return `✏️ ${EDIT_FIELDS[field].prompt(tx)}\n\n(Ketik "batal" untuk membatalkan edit.)`;
-}
-
-/** "01/12/2026", "1-12-26", "01.12.2026", "2026-12-01" → "2026-12-01". Tanggal mustahil → null */
-function parseDate(text) {
-  const s = text.trim();
-  let y;
-  let m;
-  let d;
-  let match = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
-  if (match) {
-    [, y, m, d] = match;
-  } else {
-    match = s.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2}|\d{4})$/);
-    if (!match) return null;
-    [, d, m, y] = match;
-    if (y.length === 2) y = `20${y}`;
-  }
-  [y, m, d] = [Number(y), Number(m), Number(d)];
-  // Date otomatis "menggeser" tanggal mustahil (31/02 → 03/03), jadi dicek ulang
-  const date = new Date(Date.UTC(y, m - 1, d));
-  if (date.getUTCFullYear() !== y || date.getUTCMonth() !== m - 1 || date.getUTCDate() !== d) return null;
-  return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
-}
-
-/** "75400", "75.400", "Rp 75.400", "75,400" → 75400. Format sen ("75.400,50") ditolak → null */
-function parseTotal(text) {
-  const s = text.replace(/rp\.?/i, '').replace(/\s/g, '');
-  if (!/^\d[\d.,]*$/.test(s)) return null;
-  if (/[.,]\d{1,2}$/.test(s)) return null;
-  const n = Number(s.replace(/[.,]/g, ''));
-  return n > 0 && Number.isSafeInteger(n) ? n : null;
 }
 
 /**
@@ -97,7 +70,7 @@ function parseEditValue(field, rawText) {
   }
 
   if (field === 'total') {
-    const total = parseTotal(text);
+    const total = parseRupiah(text);
     if (total === null) {
       return { ok: false, error: 'Total harus angka rupiah tanpa sen, contoh: 75400 atau 75.400.' };
     }
@@ -134,8 +107,28 @@ async function handleEditReply(bot, msg) {
       return;
     }
 
-    const parsed = parseEditValue(session.field, text);
+    let parsed;
+    if (isItemField(session.field)) {
+      // Edit item butuh daftar item terbaru dari database
+      const tx = await getTransactionById(session.transaction_id);
+      if (!tx || tx.status !== 'pending') {
+        stage = 'db_update';
+        await clearEditSession(userId);
+        await bot.sendMessage(chatId, 'Transaksi ini sudah disimpan atau dibatalkan, jadi tidak bisa diedit lagi.');
+        return;
+      }
+      parsed = applyItemEdit(tx, session.field, text);
+    } else {
+      parsed = parseEditValue(session.field, text);
+    }
+
     if (!parsed.ok) {
+      if (parsed.endSession) {
+        stage = 'db_update';
+        await clearEditSession(userId);
+        await bot.sendMessage(chatId, `⚠️ ${parsed.error}`);
+        return;
+      }
       await bot.sendMessage(chatId, `⚠️ ${parsed.error}\nCoba kirim lagi, atau ketik "batal".`);
       return;
     }

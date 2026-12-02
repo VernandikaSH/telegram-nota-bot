@@ -18,12 +18,17 @@ db.updatePendingTransaction = async (id, fields) => {
   Object.assign(tx, fields);
   return { ...tx };
 };
-db.startEditSession = async (userId, transactionId, field, summaryMessageId) => {
+db.startEditSession = async (userId, transactionId, field, summaryMessageId, promptMessageId) => {
+  if (store.failNextSession) {
+    store.failNextSession = false;
+    throw new Error('column prompt_message_id does not exist');
+  }
   store.sessions.set(String(userId), {
     telegram_user_id: String(userId),
     transaction_id: transactionId,
     field,
     summary_message_id: summaryMessageId,
+    prompt_message_id: promptMessageId,
   });
 };
 db.getEditSession = async (userId) => store.sessions.get(String(userId)) ?? null;
@@ -49,6 +54,7 @@ function makeFakeBot() {
     editMessageReplyMarkup: record('editMessageReplyMarkup'),
     editMessageText: record('editMessageText'),
     answerCallbackQuery: record('answerCallbackQuery'),
+    deleteMessage: record('deleteMessage'),
     sent: () => calls.filter((c) => c.name === 'sendMessage'),
   };
 }
@@ -188,12 +194,14 @@ test('Alur edit total: Edit → Total → ketik salah → ketik benar → ringka
 
   // 2. Pilih 💰 Total → sesi tercatat, bot bertanya dengan force_reply
   await handleCallback(bot, callback('edit_field:1:total'));
-  assert.deepEqual(store.sessions.get(String(USER_ID)), {
+  const { prompt_message_id: promptId, ...session } = store.sessions.get(String(USER_ID));
+  assert.deepEqual(session, {
     telegram_user_id: String(USER_ID),
     transaction_id: 1,
     field: 'total',
     summary_message_id: SUMMARY_MSG_ID,
   });
+  assert.equal(typeof promptId, 'number');
   const prompt = bot.sent().at(-1);
   assert.match(prompt.args[1], /Kirim total yang benar/);
   assert.equal(prompt.args[2].reply_markup.force_reply, true);
@@ -301,4 +309,300 @@ test('asText: teks yang bisa dianggap rumus diberi awalan petik', () => {
 test('cellRef: rumus rujukan aman untuk nama sheet berspasi/berpetik', () => {
   assert.equal(cellRef('Sheet1', 'D15'), `=IF('Sheet1'!D15="","",'Sheet1'!D15)`);
   assert.equal(cellRef("Nota Bu'Ani", 'B2'), `=IF('Nota Bu''Ani'!B2="","",'Nota Bu''Ani'!B2)`);
+});
+
+// ===================================================================
+// ===== Tahap 2: edit item =====
+// ===================================================================
+
+const { parseRupiah, parseQtyPrice } = require('../src/validation/parseInput');
+const { parseNewItem, parseItemEdit, revalidate, buildItemListKeyboard } = require('../src/handlers/itemEditHandler');
+
+const it2 = (name, qty, price, line_total) => ({ type: 'item', name, qty, price, line_total });
+
+/** Struk "2rb + 5rb tapi total tercetak 6rb" → selisih. Item B sebenarnya 4rb. */
+function seedItemsTx(overrides = {}) {
+  return seedTx({
+    items: [it2('A', 1, 2000, 2000), it2('B', 1, 5000, 5000)],
+    printed_total: 6000,
+    computed_total: 7000,
+    total: null,
+    validation_status: 'selisih',
+    ...overrides,
+  });
+}
+
+// ----- Pembaca input -----
+
+test('parseRupiah: opsi nol & minus', () => {
+  assert.equal(parseRupiah('0'), null);
+  assert.equal(parseRupiah('0', { allowZero: true }), 0);
+  assert.equal(parseRupiah('-800'), null);
+  assert.equal(parseRupiah('-800', { allowNegative: true }), -800);
+  assert.equal(parseRupiah('-Rp 1.500', { allowNegative: true }), -1500);
+  assert.equal(parseRupiah('Rp 75.400'), 75400);
+});
+
+test('parseQtyPrice: berbagai penulisan qty × harga', () => {
+  assert.deepEqual(parseQtyPrice('2 x 5.500'), { qty: 2, price: 5500, line_total: 11000 });
+  assert.deepEqual(parseQtyPrice('2x5500'), { qty: 2, price: 5500, line_total: 11000 });
+  assert.deepEqual(parseQtyPrice('3 @ 3.190'), { qty: 3, price: 3190, line_total: 9570 });
+  assert.deepEqual(parseQtyPrice('0,512 x 25.000'), { qty: 0.512, price: 25000, line_total: 12800 });
+  assert.equal(parseQtyPrice('5500'), null);
+  assert.equal(parseQtyPrice('0 x 5500'), null);
+});
+
+test('parseNewItem: "nama : jumlah" dan "nama : qty x harga"', () => {
+  assert.deepEqual(parseNewItem('Aqua 600ml : 3.500'), {
+    ok: true,
+    item: { type: 'item', name: 'Aqua 600ml', qty: 1, price: 3500, line_total: 3500, added_by_user: true },
+  });
+  assert.deepEqual(parseNewItem('Aqua 600ml : 2 x 3.500'), {
+    ok: true,
+    item: { type: 'item', name: 'Aqua 600ml', qty: 2, price: 3500, line_total: 7000, added_by_user: true },
+  });
+  // Titik dua terakhir yang dipakai sebagai pemisah
+  assert.equal(parseNewItem('Kopi 2:1 : 5.000').item.name, 'Kopi 2:1');
+  for (const bad of ['Aqua 3500', ': 3500', 'Aqua :', 'Aqua : abc']) {
+    assert.equal(parseNewItem(bad).ok, false, bad);
+  }
+});
+
+test('parseItemEdit: diskon/batal selalu negatif, qty × harga hanya untuk barang', () => {
+  const disc = { type: 'item_discount', name: 'Disc.', qty: null, price: null, line_total: -800 };
+  assert.equal(parseItemEdit('amount', '500', disc).item.line_total, -500);
+  assert.equal(parseItemEdit('amount', '-500', disc).item.line_total, -500);
+  assert.equal(parseItemEdit('qtyprice', '2 x 500', disc).ok, false);
+
+  const item = it2('A', 1, 2000, 2000);
+  assert.equal(parseItemEdit('amount', '0', item).item.line_total, 0); // barang gratis boleh
+  assert.equal(parseItemEdit('amount', '-500', item).ok, false);
+  assert.deepEqual(parseItemEdit('qtyprice', '3 x 2.000', item).item, it2('A', 3, 2000, 6000));
+  assert.equal(parseItemEdit('name', '  ', item).ok, false);
+});
+
+// ----- Validasi ulang -----
+
+test('revalidate: memperbaiki item yang salah baca → selisih jadi cocok', () => {
+  const tx = seedItemsTx();
+  const fields = revalidate(tx, [it2('A', 1, 2000, 2000), it2('B', 1, 4000, 4000)]);
+  assert.equal(fields.validation_status, 'ok');
+  assert.equal(fields.total, 6000);
+  assert.equal(fields.computed_total, 6000);
+  assert.equal(fields.validation_notes, null);
+});
+
+test('revalidate: total yang diisi manual tidak ditimpa', () => {
+  const tx = seedItemsTx({ total: 9999, validation_status: 'diedit_user' });
+  const fields = revalidate(tx, [it2('A', 1, 2000, 2000), it2('B', 1, 4000, 4000)]);
+  assert.equal('total' in fields, false);
+  assert.equal('validation_status' in fields, false);
+  assert.equal(fields.computed_total, 6000);
+  assert.match(fields.validation_notes, /Hitungan bot dari item sekarang Rp6\.000/);
+});
+
+// ----- Alur di Telegram -----
+
+test('Menu edit punya tombol 🧾 Item → daftar item', async () => {
+  seedItemsTx();
+  const bot = makeFakeBot();
+  await handleCallback(bot, callback('edit:1'));
+  assert.ok(flatButtons(bot.calls[0].args[0].inline_keyboard).includes('edit_items:1:0'));
+
+  await handleCallback(bot, callback('edit_items:1:0'));
+  const list = bot.calls.filter((c) => c.name === 'editMessageReplyMarkup').at(-1).args[0].inline_keyboard;
+  assert.deepEqual(flatButtons(list), ['item_pick:1:0', 'item_pick:1:1', 'item_add:1', 'edit:1']);
+  assert.equal(list[1][0].text, '2. B · Rp5.000');
+});
+
+test('Daftar item lebih dari 8 → dibagi per halaman', () => {
+  const items = Array.from({ length: 10 }, (_, i) => it2(`Item ${i + 1}`, 1, 1000, 1000));
+  const page0 = flatButtons(buildItemListKeyboard({ id: 1, items }, 0));
+  assert.equal(page0.filter((d) => d.startsWith('item_pick')).length, 8);
+  assert.ok(page0.includes('edit_items:1:1'));
+  assert.ok(!page0.includes('edit_items:1:-1'));
+
+  const page1 = flatButtons(buildItemListKeyboard({ id: 1, items }, 1));
+  assert.deepEqual(page1.filter((d) => d.startsWith('item_pick')), ['item_pick:1:8', 'item_pick:1:9']);
+  assert.ok(page1.includes('edit_items:1:0'));
+});
+
+test('Alur edit jumlah item: pilih item → Jumlah → ketik → selisih jadi cocok', async () => {
+  seedItemsTx();
+  const bot = makeFakeBot();
+
+  await handleCallback(bot, callback('item_pick:1:1'));
+  const menu = bot.calls.find((c) => c.name === 'editMessageReplyMarkup').args[0].inline_keyboard;
+  assert.deepEqual(flatButtons(menu), [
+    'item_field:1:1:name',
+    'item_field:1:1:amount',
+    'item_field:1:1:qtyprice',
+    'item_del:1:1',
+    'edit_items:1:0',
+  ]);
+  assert.match(bot.calls.find((c) => c.name === 'answerCallbackQuery').args[1].text, /Item 2: B/);
+
+  await handleCallback(bot, callback('item_field:1:1:amount'));
+  assert.equal(store.sessions.get(String(USER_ID)).field, 'item_amount:1');
+  assert.match(bot.sent().at(-1).args[1], /Jumlah sekarang: Rp5\.000/);
+
+  await handleEditReply(bot, textMsg('4.000'));
+  const tx = store.tx.get(1);
+  assert.equal(tx.items[1].line_total, 4000);
+  assert.equal(tx.validation_status, 'ok');
+  assert.equal(tx.total, 6000);
+  assert.equal(store.sessions.has(String(USER_ID)), false);
+
+  const summary = bot.sent().at(-1);
+  assert.match(summary.args[1], /✅ Total cocok/);
+  assert.deepEqual(flatButtons(summary.args[2].reply_markup.inline_keyboard), ['confirm:1', 'cancel:1', 'edit:1']);
+});
+
+test('Edit qty × harga → jumlah dihitung otomatis', async () => {
+  seedItemsTx();
+  const bot = makeFakeBot();
+  await handleCallback(bot, callback('item_field:1:0:qtyprice'));
+  await handleEditReply(bot, textMsg('2 x 500'));
+  assert.deepEqual(store.tx.get(1).items[0], it2('A', 2, 500, 1000));
+});
+
+test('Tambah item', async () => {
+  seedItemsTx({ printed_total: 10500 });
+  const bot = makeFakeBot();
+  await handleCallback(bot, callback('item_add:1'));
+  assert.match(bot.sent().at(-1).args[1], /nama : jumlah/);
+
+  await handleEditReply(bot, textMsg('Aqua : 3.500'));
+  const tx = store.tx.get(1);
+  assert.equal(tx.items.length, 3);
+  assert.equal(tx.items[2].name, 'Aqua');
+  assert.equal(tx.validation_status, 'ok'); // 2.000 + 5.000 + 3.500 = 10.500
+});
+
+// ----- Penanda item tambahan -----
+
+test('Item tambahan: catatan, ringkasan, dan daftar item memberi tanda', async () => {
+  // Kasus dari tes manual: subtotal tercetak 130.650, total tidak terlihat, lalu tambah Aqua 3 x 1000
+  seedItemsTx({
+    items: [it2('Belanja', 1, 130650, 130650)],
+    subtotal: 130650,
+    printed_total: null,
+    validation_status: 'total_dihitung_bot',
+  });
+  const bot = makeFakeBot();
+  await handleCallback(bot, callback('item_add:1'));
+  await handleEditReply(bot, textMsg('Aqua : 3 x 1000'));
+
+  const tx = store.tx.get(1);
+  assert.equal(tx.items[1].added_by_user, true);
+  assert.match(tx.validation_notes, /Subtotal tercetak Rp130\.650, tapi jumlah baris item Rp133\.650/);
+  assert.match(tx.validation_notes, /Termasuk 1 item tambahan dari user/);
+
+  assert.match(bot.sent().at(-1).args[1], /• Aqua \(tambahan\) — 3 × Rp1\.000 = Rp3\.000/);
+  assert.equal(buildItemListKeyboard(tx, 0)[1][0].text, '2. ➕ Aqua · Rp3.000');
+
+  // Mengedit item tambahan tidak menghilangkan tandanya
+  await handleCallback(bot, callback('item_field:1:1:name'));
+  await handleEditReply(bot, textMsg('Aqua 600ml'));
+  assert.equal(store.tx.get(1).items[1].added_by_user, true);
+});
+
+// ----- Tombol edit tidak bisa "dispam" -----
+
+test('Tombol yang sama ditekan lagi → tidak kirim pertanyaan baru', async () => {
+  seedTx();
+  const bot = makeFakeBot();
+  await handleCallback(bot, callback('edit_field:1:total'));
+  await handleCallback(bot, callback('edit_field:1:total'));
+  await handleCallback(bot, callback('edit_field:1:total'));
+
+  assert.equal(bot.sent().length, 1);
+  const toasts = bot.calls.filter((c) => c.name === 'answerCallbackQuery').slice(1);
+  assert.equal(toasts.length, 2);
+  toasts.forEach((t) => assert.match(t.args[1].text, /Ketik jawabannya di chat/));
+});
+
+test('Pindah ke field lain → pertanyaan lama dihapus, hanya satu pertanyaan aktif', async () => {
+  seedItemsTx();
+  const bot = makeFakeBot();
+  await handleCallback(bot, callback('edit_field:1:store_name'));
+  const firstPromptId = store.sessions.get(String(USER_ID)).prompt_message_id;
+
+  await handleCallback(bot, callback('edit_field:1:total'));
+  const deleted = bot.calls.filter((c) => c.name === 'deleteMessage');
+  assert.deepEqual(deleted.map((c) => c.args), [[CHAT_ID, firstPromptId]]);
+  assert.equal(store.sessions.get(String(USER_ID)).field, 'total');
+
+  // Berlaku juga antar tombol item: Jumlah item 2 → Nama item 1 → Tambah item
+  await handleCallback(bot, callback('item_field:1:1:amount'));
+  await handleCallback(bot, callback('item_field:1:1:amount')); // ditekan lagi → diabaikan
+  await handleCallback(bot, callback('item_field:1:0:name'));
+  await handleCallback(bot, callback('item_add:1'));
+  assert.equal(bot.calls.filter((c) => c.name === 'deleteMessage').length, 4);
+  assert.equal(bot.sent().length, 5);
+  assert.equal(store.sessions.get(String(USER_ID)).field, 'item_add');
+});
+
+test('Gagal mencatat sesi → pertanyaan yang baru dikirim ikut dihapus', async () => {
+  seedTx();
+  const bot = makeFakeBot();
+  store.failNextSession = true;
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    await handleCallback(bot, callback('edit_field:1:total'));
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(bot.sent().length, 1); // pertanyaan sempat terkirim...
+  assert.equal(bot.calls.filter((c) => c.name === 'deleteMessage').length, 1); // ...lalu dihapus lagi
+  assert.equal(store.sessions.has(String(USER_ID)), false);
+  assert.match(bot.calls.at(-1).args[1].text, /Gagal memproses edit/);
+});
+
+test('Hapus item: konfirmasi dulu, lalu ringkasan di pesan yang sama diperbarui', async () => {
+  seedItemsTx({ printed_total: 2000 });
+  const bot = makeFakeBot();
+
+  await handleCallback(bot, callback('item_del:1:1'));
+  const confirm = bot.calls.find((c) => c.name === 'editMessageReplyMarkup').args[0].inline_keyboard;
+  assert.deepEqual(flatButtons(confirm), ['item_delok:1:1', 'item_pick:1:1']);
+  assert.equal(store.tx.get(1).items.length, 2); // belum terhapus
+
+  await handleCallback(bot, callback('item_delok:1:1'));
+  const tx = store.tx.get(1);
+  assert.deepEqual(tx.items.map((i) => i.name), ['A']);
+  assert.equal(tx.validation_status, 'ok');
+
+  const edited = bot.calls.find((c) => c.name === 'editMessageText');
+  assert.equal(edited.args[1].message_id, SUMMARY_MSG_ID);
+  assert.doesNotMatch(edited.args[0], /• B/);
+  assert.deepEqual(flatButtons(edited.args[1].reply_markup.inline_keyboard), ['item_pick:1:0', 'item_add:1', 'edit:1']);
+});
+
+test('Tombol item basi (item sudah tidak ada) → ditolak dengan sopan', async () => {
+  seedItemsTx();
+  const bot = makeFakeBot();
+  await handleCallback(bot, callback('item_pick:1:5'));
+  assert.match(bot.calls[0].args[1].text, /Item tidak ditemukan/);
+});
+
+test('Item terhapus saat pertanyaan edit masih terbuka → sesi diakhiri', async () => {
+  seedItemsTx();
+  const bot = makeFakeBot();
+  await handleCallback(bot, callback('item_field:1:1:name'));
+  store.tx.get(1).items.pop();
+
+  await handleEditReply(bot, textMsg('Nama baru'));
+  assert.match(bot.sent().at(-1).args[1], /Item ini sudah tidak ada/);
+  assert.equal(store.sessions.has(String(USER_ID)), false);
+});
+
+test('Simpan dengan total kosong → ditolak, tidak menulis ke Sheets', async () => {
+  seedTx({ items: [], printed_total: null, computed_total: null, total: null, validation_status: 'total_tidak_terbaca' });
+  const bot = makeFakeBot();
+  await handleCallback(bot, callback('confirm:1'));
+  assert.equal(bot.calls.length, 1);
+  assert.match(bot.calls[0].args[1].text, /Total belum ada/);
+  assert.equal(store.tx.get(1).status, 'pending');
 });

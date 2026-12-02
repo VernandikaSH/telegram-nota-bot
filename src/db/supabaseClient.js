@@ -95,13 +95,15 @@ async function updatePendingTransaction(id, fields) {
 /**
  * Mulai (atau timpa) sesi edit milik user. Satu user hanya punya satu sesi aktif.
  * @param {number} summaryMessageId - pesan ringkasan yang tombolnya ditekan, supaya nanti bisa dirapikan
+ * @param {number} promptMessageId - pesan pertanyaan bot, supaya bisa dihapus kalau user pindah field
  */
-async function startEditSession(telegramUserId, transactionId, field, summaryMessageId) {
+async function startEditSession(telegramUserId, transactionId, field, summaryMessageId, promptMessageId) {
   const { error } = await supabase.from('edit_sessions').upsert({
     telegram_user_id: String(telegramUserId),
     transaction_id: transactionId,
     field,
     summary_message_id: summaryMessageId,
+    prompt_message_id: promptMessageId,
     created_at: new Date().toISOString(),
   });
   if (error) throw error;

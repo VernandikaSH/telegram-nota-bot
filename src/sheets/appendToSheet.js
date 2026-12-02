@@ -189,8 +189,10 @@ async function appendToSheet(transaction) {
     let jumlah = '';
     if (typeof item.line_total === 'number') jumlah = item.line_total;
     else if (typeof item.qty === 'number' && typeof item.price === 'number') jumlah = item.qty * item.price;
-    const name = item.type === 'void' ? `${item.name || ''} (batal)` : item.name || '';
-    rows.push([item.type === 'item_discount' ? `   ${name}` : name, qty, price, jumlah]);
+    let name = item.type === 'void' ? `${item.name || ''} (batal)` : item.name || '';
+    if (item.added_by_user) name += ' (tambahan)';
+    // Nama item bisa diketik user (edit/tambah item) → amankan dari rumus
+    rows.push([item.type === 'item_discount' ? `   ${name}` : asText(name), qty, price, jumlah]);
   });
 
   rows.push([]);

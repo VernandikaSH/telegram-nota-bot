@@ -1,11 +1,12 @@
 const {
   getTransactionById,
   updateTransactionStatus,
-  startEditSession,
 } = require('../db/supabaseClient');
+const { openEditPrompt } = require('./editPrompt');
 const { appendToSheet } = require('../sheets/appendToSheet');
 const { logError, formatRupiah, buildKeyboard } = require('./photoHandler');
 const { EDIT_FIELDS, buildEditMenuKeyboard, promptText } = require('./editHandler');
+const { handleItemCallback } = require('./itemEditHandler');
 
 const CONFIRM_ACTIONS = ['confirm', 'confirm_printed', 'confirm_computed'];
 
@@ -16,11 +17,11 @@ const CALLBACK_ERROR_MESSAGES = {
   PARTIAL_SAVE:
     '⚠️ Data SUDAH tersimpan ke Google Sheets, tapi status gagal diperbarui. Jangan tekan Simpan lagi supaya tidak dobel.',
   REPLY_ERROR: 'Transaksi sudah diproses, tapi tampilan pesan gagal diperbarui.',
-  EDIT_ERROR: '⚠️ Gagal membuka menu edit. Coba tekan lagi sebentar lagi ya.',
+  EDIT_ERROR: '⚠️ Gagal memproses edit. Coba tekan lagi sebentar lagi ya.',
 };
 
 function classifyCallbackError(stage, action) {
-  if (action && action.startsWith('edit')) return 'EDIT_ERROR';
+  if (action && (action.startsWith('edit') || action.startsWith('item_'))) return 'EDIT_ERROR';
   if (stage === 'sheets') return 'SHEETS_ERROR';
   if (stage === 'db_update' && CONFIRM_ACTIONS.includes(action)) return 'PARTIAL_SAVE';
   if (stage === 'reply') return 'REPLY_ERROR';
@@ -36,10 +37,12 @@ async function handleCallback(bot, callbackQuery) {
   const chatId = callbackQuery.message.chat.id;
   const messageId = callbackQuery.message.message_id;
   // format: "confirm:<id>", "confirm_printed:<id>", "confirm_computed:<id>", "cancel:<id>",
-  // "edit:<id>", "edit_back:<id>", atau "edit_field:<id>:<field>"
+  // "edit:<id>", "edit_back:<id>", "edit_field:<id>:<field>",
+  // atau tombol item: "edit_items:<id>:<halaman>", "item_pick:<id>:<idx>", "item_field:<id>:<idx>:<bagian>", dst.
   const data = callbackQuery.data;
 
-  const [action, idStr, field] = data.split(':');
+  const [action, idStr, ...args] = data.split(':');
+  const field = args[0];
   const transactionId = Number(idStr);
 
   let stage = 'db_read';
@@ -74,6 +77,15 @@ async function handleCallback(bot, callbackQuery) {
         total = tx.computed_total;
         validationStatus = 'selisih_pakai_hitungan';
         choiceText = ` (pakai hitungan bot ${formatRupiah(total)})`;
+      }
+
+      // Bisa terjadi kalau semua item dihapus dan struk tidak punya total tercetak
+      if (total === null || total === undefined) {
+        await bot.answerCallbackQuery(callbackQuery.id, {
+          text: 'Total belum ada. Isi dulu lewat ✏️ Edit → Total atau tambahkan item.',
+          show_alert: true,
+        });
+        return;
       }
 
       stage = 'sheets';
@@ -115,15 +127,8 @@ async function handleCallback(bot, callbackQuery) {
         await bot.answerCallbackQuery(callbackQuery.id, { text: 'Field ini tidak bisa diedit.' });
         return;
       }
-      stage = 'db_update';
-      await startEditSession(callbackQuery.from.id, transactionId, field, messageId);
-
       stage = 'reply';
-      // force_reply: Telegram langsung membuka kolom balasan ke pertanyaan ini
-      await bot.sendMessage(chatId, promptText(field, tx), {
-        reply_markup: { force_reply: true },
-      });
-      await bot.answerCallbackQuery(callbackQuery.id);
+      await openEditPrompt(bot, callbackQuery, transactionId, field, promptText(field, tx));
     } else if (action === 'edit_back') {
       stage = 'reply';
       await bot.editMessageReplyMarkup(
@@ -131,6 +136,9 @@ async function handleCallback(bot, callbackQuery) {
         { chat_id: chatId, message_id: messageId }
       );
       await bot.answerCallbackQuery(callbackQuery.id);
+    } else if (action === 'edit_items' || action.startsWith('item_')) {
+      stage = 'reply';
+      await handleItemCallback(bot, callbackQuery, tx, action, args);
     }
   } catch (err) {
     const type = classifyCallbackError(stage, action);
