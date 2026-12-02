@@ -4,7 +4,7 @@ const assert = require('node:assert/strict');
 const { validateReceipt } = require('../src/validation/validateReceipt');
 
 process.env.GEMINI_API_KEY = process.env.GEMINI_API_KEY || 'test';
-const { normalizeExtraction } = require('../src/ai/extractReceipt');
+const { normalizeExtraction, RESPONSE_SCHEMA } = require('../src/ai/extractReceipt');
 
 const item = (name, qty, price, line_total) => ({ type: 'item', name, qty, price, line_total });
 const base = { subtotal: null, adjustments: [], total: null, paid: null, change: null };
@@ -300,4 +300,24 @@ test('normalizeExtraction: format angka teks, tanda negatif, dan tipe', () => {
   ]);
   assert.equal(n.total, 75400);
   assert.equal(n.paid, null);
+});
+
+// ===== Skema structured output Gemini =====
+
+test('RESPONSE_SCHEMA sinkron dengan field yang dibaca normalizeExtraction', () => {
+  const sortKeys = (o) => Object.keys(o).sort();
+  const n = normalizeExtraction({
+    items: [{ type: 'item', name: 'A', qty: 1, price: 1, line_total: 1 }],
+    adjustments: [{ label: 'V', type: 'voucher', amount: -1 }],
+  });
+
+  const check = (schema, sample) => {
+    const props = sortKeys(schema.properties);
+    assert.deepEqual(props, sortKeys(sample), 'field skema ≠ field hasil normalisasi');
+    assert.deepEqual([...schema.required].sort(), props, 'semua field harus required');
+    assert.deepEqual([...schema.propertyOrdering].sort(), props, 'propertyOrdering harus memuat semua field');
+  };
+  check(RESPONSE_SCHEMA, n);
+  check(RESPONSE_SCHEMA.properties.items.items, n.items[0]);
+  check(RESPONSE_SCHEMA.properties.adjustments.items, n.adjustments[0]);
 });

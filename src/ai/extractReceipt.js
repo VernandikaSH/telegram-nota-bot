@@ -1,26 +1,63 @@
-const { GoogleGenerativeAI } = require('@google/generative-ai');
+const { GoogleGenerativeAI, SchemaType } = require('@google/generative-ai');
 
 const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
 
+const ITEM_TYPES = ['item', 'item_discount', 'void'];
+const ADJUSTMENT_TYPES = ['discount', 'voucher', 'tax', 'service', 'rounding', 'other'];
+
+const nullableInt = (description) => ({ type: SchemaType.INTEGER, nullable: true, description });
+
+/**
+ * Cetakan jawaban Gemini (structured output). Gemini dipaksa menjawab JSON murni sesuai cetakan ini:
+ * nama field pasti sama, angka pasti angka, dan "type" pasti salah satu nilai enum.
+ * propertyOrdering = urutan Gemini mengisi field, dibuat sama dengan urutan baca struk (atas ke bawah).
+ */
+const RESPONSE_SCHEMA = {
+  type: SchemaType.OBJECT,
+  properties: {
+    store_name: { type: SchemaType.STRING, nullable: true },
+    transaction_date: { type: SchemaType.STRING, nullable: true, description: 'Format YYYY-MM-DD' },
+    items: {
+      type: SchemaType.ARRAY,
+      items: {
+        type: SchemaType.OBJECT,
+        properties: {
+          type: { type: SchemaType.STRING, format: 'enum', enum: ITEM_TYPES },
+          name: { type: SchemaType.STRING },
+          qty: { type: SchemaType.NUMBER, nullable: true },
+          price: nullableInt('Harga satuan yang tercetak'),
+          line_total: nullableInt('Nominal di kolom paling kanan baris ini'),
+        },
+        required: ['type', 'name', 'qty', 'price', 'line_total'],
+        propertyOrdering: ['type', 'name', 'qty', 'price', 'line_total'],
+      },
+    },
+    subtotal: nullableInt(),
+    adjustments: {
+      type: SchemaType.ARRAY,
+      items: {
+        type: SchemaType.OBJECT,
+        properties: {
+          label: { type: SchemaType.STRING },
+          type: { type: SchemaType.STRING, format: 'enum', enum: ADJUSTMENT_TYPES },
+          amount: { type: SchemaType.INTEGER },
+        },
+        required: ['label', 'type', 'amount'],
+        propertyOrdering: ['label', 'type', 'amount'],
+      },
+    },
+    total: nullableInt(),
+    paid: nullableInt(),
+    change: nullableInt(),
+  },
+  required: ['store_name', 'transaction_date', 'items', 'subtotal', 'adjustments', 'total', 'paid', 'change'],
+  propertyOrdering: ['store_name', 'transaction_date', 'items', 'subtotal', 'adjustments', 'total', 'paid', 'change'],
+};
+
+// Bentuk JSON sudah diatur RESPONSE_SCHEMA; prompt ini hanya berisi aturan MEMBACA struk
 const EXTRACTION_PROMPT = `
 Kamu adalah asisten yang MENYALIN isi foto struk/nota belanja Indonesia.
 Tugasmu hanya menyalin angka yang tercetak. JANGAN menghitung, menjumlahkan, atau menebak angka.
-Keluarkan HANYA JSON valid (tanpa markdown, tanpa penjelasan tambahan) dengan struktur persis seperti ini:
-
-{
-  "store_name": "string atau null",
-  "transaction_date": "YYYY-MM-DD atau null",
-  "items": [
-    { "type": "item", "name": "string", "qty": number atau null, "price": number atau null, "line_total": number atau null }
-  ],
-  "subtotal": number atau null,
-  "adjustments": [
-    { "label": "string", "type": "discount", "amount": number }
-  ],
-  "total": number atau null,
-  "paid": number atau null,
-  "change": number atau null
-}
 
 Aturan angka:
 - Semua nominal ditulis sebagai bilangan bulat rupiah. Koma atau titik pada nominal adalah PEMISAH RIBUAN:
@@ -51,11 +88,7 @@ Aturan bagian bawah struk:
   tulis null. JANGAN dihitung sendiri.
 - "paid": nominal TUNAI/Bayar/Payment/Debit. "change": nominal KEMBALI/Kembalian. null jika tidak ada.
 - Jika tanggal tidak terlihat di struk, tulis null.
-- Jangan tambahkan field lain di luar struktur di atas.
 `;
-
-const ITEM_TYPES = ['item', 'item_discount', 'void'];
-const ADJUSTMENT_TYPES = ['discount', 'voucher', 'tax', 'service', 'rounding', 'other'];
 
 /**
  * Ubah nominal jadi bilangan bulat rupiah. Menerima angka, atau teks seperti "13,500", "(3,600)", "-800".
@@ -127,7 +160,13 @@ function normalizeExtraction(parsed) {
  * @returns {Promise<object>} data terstruktur hasil ekstraksi
  */
 async function extractReceipt(imageBuffer, mimeType = 'image/jpeg') {
-  const model = genAI.getGenerativeModel({ model: 'gemini-2.5-flash' });
+  const model = genAI.getGenerativeModel({
+    model: 'gemini-2.5-flash',
+    generationConfig: {
+      responseMimeType: 'application/json',
+      responseSchema: RESPONSE_SCHEMA,
+    },
+  });
 
   const result = await model.generateContent([
     { text: EXTRACTION_PROMPT },
@@ -148,16 +187,11 @@ async function extractReceipt(imageBuffer, mimeType = 'image/jpeg') {
     throw err;
   }
 
-  // Gemini kadang membungkus JSON dengan ```json ... ``` walau sudah diminta tidak.
-  const cleaned = rawText
-    .replace(/^```json\s*/i, '')
-    .replace(/^```\s*/i, '')
-    .replace(/```\s*$/i, '')
-    .trim();
-
+  // Dengan responseSchema, jawaban sudah JSON murni (tanpa ```json). Parse tetap dijaga untuk
+  // kasus langka seperti jawaban terpotong karena struk sangat panjang.
   let parsed;
   try {
-    parsed = JSON.parse(cleaned);
+    parsed = JSON.parse(rawText);
   } catch (err) {
     const parseErr = new Error(
       `Gagal parse hasil Gemini sebagai JSON. Raw output: ${rawText.slice(0, 500)}`
@@ -181,4 +215,4 @@ async function extractReceipt(imageBuffer, mimeType = 'image/jpeg') {
   return normalized;
 }
 
-module.exports = { extractReceipt, normalizeExtraction };
+module.exports = { extractReceipt, normalizeExtraction, RESPONSE_SCHEMA };
