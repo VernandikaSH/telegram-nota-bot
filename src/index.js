@@ -7,6 +7,7 @@ const { handlePhoto } = require('./handlers/photoHandler');
 const { handleCallback } = require('./handlers/callbackHandler');
 const { handleEditReply } = require('./handlers/editHandler');
 const { cleanupExpiredEditSessions } = require('./handlers/editPrompt');
+const { isAllowed, ALLOWED } = require('./auth/whitelist');
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const WEBHOOK_URL = process.env.WEBHOOK_URL; // kosongkan untuk mode polling (lokal)
@@ -15,6 +16,12 @@ const PORT = process.env.PORT || 8080;
 if (!TOKEN) {
   console.error('TELEGRAM_BOT_TOKEN belum diset di .env');
   process.exit(1);
+}
+
+if (ALLOWED.size === 0) {
+  console.warn('⚠️  ALLOWED_USER_IDS kosong — semua user akan ditolak. Kirim /start ke bot untuk melihat ID kamu.');
+} else {
+  console.log(`🔒 Whitelist aktif: ${ALLOWED.size} user diizinkan`);
 }
 
 const app = express();
@@ -53,21 +60,38 @@ app.listen(PORT, () => {
 
 // ==== Routing pesan Telegram ====
 
+// Balasan untuk user yang tidak ada di whitelist (menyertakan ID-nya supaya mudah didaftarkan)
+function rejectUser(msg) {
+  console.log(`⛔ Akses ditolak: user ${msg.from?.id} (@${msg.from?.username || '-'})`);
+  return bot.sendMessage(
+    msg.chat.id,
+    `⛔ Bot ini privat. ID Telegram kamu: ${msg.from?.id}`
+  ).catch((err) => console.error('Gagal kirim pesan tolak:', err.message));
+}
+
 bot.on('photo', (msg) => {
+  if (!isAllowed(msg.from?.id)) return rejectUser(msg);
   handlePhoto(bot, msg);
 });
 
 bot.on('callback_query', (callbackQuery) => {
+  if (!isAllowed(callbackQuery.from?.id)) {
+    return bot.answerCallbackQuery(callbackQuery.id, { text: '⛔ Kamu tidak diizinkan memakai bot ini.' })
+      .catch((err) => console.error('Gagal jawab callback:', err.message));
+  }
   handleCallback(bot, callbackQuery);
 });
 
 // Teks biasa = jawaban untuk sesi edit (kalau ada). Perintah "/..." ditangani handler lain.
+// User di luar whitelist diabaikan diam-diam supaya tidak spam balasan.
 bot.on('text', (msg) => {
   if (msg.text.startsWith('/')) return;
+  if (!isAllowed(msg.from?.id)) return;
   handleEditReply(bot, msg);
 });
 
 bot.onText(/\/start/, (msg) => {
+  if (!isAllowed(msg.from?.id)) return rejectUser(msg);
   bot.sendMessage(
     msg.chat.id,
     '👋 Halo! Kirim foto struk/nota belanja ke sini, nanti saya bacakan ringkasannya dan bisa langsung kamu simpan ke Google Sheets.'
