@@ -302,6 +302,37 @@ test('normalizeExtraction: format angka teks, tanda negatif, dan tipe', () => {
   assert.equal(n.paid, null);
 });
 
+test('normalizeExtraction: barang tanpa qty tercetak dianggap 1, harga satuan = jumlah', () => {
+  // Meniru jawaban Gemini untuk struk supermarket yang hanya mencetak qty kalau > 1
+  const n = normalizeExtraction({
+    items: [
+      { type: 'item', name: 'GREENFIELDS', qty: null, price: null, line_total: 46990 },
+      { type: 'item', name: 'INDOMIE KALDU AYAM75', qty: 3, price: 3190, line_total: 9570 },
+      { type: 'item', name: 'APEL FUJI', qty: 0.512, price: null, line_total: 25000 },
+      { type: 'item', name: 'TEH', qty: null, price: 4000, line_total: 4000 },
+      { type: 'item', name: 'KOPI', qty: null, price: 5000, line_total: 10000 },
+      { type: 'item', name: 'KERTAS', qty: null, price: null, line_total: null },
+      { type: 'item_discount', name: 'Disc.', qty: null, price: null, line_total: -800 },
+    ],
+    total: 94760,
+  });
+  const qtyPrice = n.items.map((it) => [it.name, it.qty, it.price]);
+  assert.deepEqual(qtyPrice, [
+    ['GREENFIELDS', 1, 46990],
+    ['INDOMIE KALDU AYAM75', 3, 3190],
+    ['APEL FUJI', 0.512, null], // berat tercetak → tidak diubah
+    ['TEH', 1, 4000], // harga satuan = jumlah → jelas 1
+    ['KOPI', null, 5000], // harga ≠ jumlah → qty bukan 1, tidak ditebak
+    ['KERTAS', null, null], // tidak ada nominal → tidak diisi
+    ['Disc.', null, null], // baris diskon tidak diubah
+  ]);
+
+  // Aturan ini tidak memunculkan catatan "baris tidak cocok" di validasi
+  const r = validateReceipt(n);
+  assert.equal(r.status, 'ok');
+  assert.deepEqual(r.notes.filter((note) => note.startsWith('Baris "GREENFIELDS"') || note.startsWith('Baris "TEH"')), []);
+});
+
 // ===== Skema structured output Gemini =====
 
 test('RESPONSE_SCHEMA sinkron dengan field yang dibaca normalizeExtraction', () => {

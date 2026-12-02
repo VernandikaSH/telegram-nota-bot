@@ -23,7 +23,7 @@ const RESPONSE_SCHEMA = {
         type: SchemaType.OBJECT,
         properties: {
           type: { type: SchemaType.STRING, format: 'enum', enum: ITEM_TYPES },
-          name: { type: SchemaType.STRING },
+          name: { type: SchemaType.STRING, description: 'Nama barang saja, tanpa kode produk/PLU/barcode' },
           qty: { type: SchemaType.NUMBER, nullable: true },
           price: nullableInt('Harga satuan yang tercetak'),
           line_total: nullableInt('Nominal di kolom paling kanan baris ini'),
@@ -68,9 +68,12 @@ Aturan angka:
 Aturan "items" (bagian daftar belanja, salin baris demi baris sesuai urutan di struk):
 - type "item": barang biasa. "price" = harga satuan yang tercetak (null jika tidak ada),
   "line_total" = nominal di kolom paling kanan baris itu.
+- "name" berisi nama barang saja. JANGAN sertakan kode produk/PLU/barcode (deretan angka) yang tercetak
+  di depan atau di belakang nama: "36557816 GREENFIELDS" ditulis "GREENFIELDS".
 - Jika qty dan harga satuan tercetak di baris BAWAH nama barang (contoh "3 @ 3,190"), gabungkan ke barang di atasnya
   (qty 3, price 3190). Jangan dijadikan baris baru.
-- Barang timbangan tanpa qty tercetak: qty null, price null, line_total diisi.
+- Barang tanpa qty tercetak (dibeli satuan, atau barang timbangan tanpa berat tercetak): qty null, price null,
+  line_total diisi.
 - type "item_discount": baris potongan yang tercetak di bawah sebuah barang (contoh "Disc. -800", "HEMAT -500").
   line_total negatif.
 - type "void": baris CANCEL/VOID/BATAL. line_total negatif.
@@ -121,11 +124,20 @@ function normalizeExtraction(parsed) {
     // Diskon dan pembatalan selalu negatif, walau Gemini lupa memberi tanda minus
     if (type !== 'item' && lineTotal !== null && lineTotal > 0) lineTotal = -lineTotal;
     const defaultName = { item: '(tanpa nama)', item_discount: 'Diskon', void: 'Batal' }[type];
+    let qty = toQty(it.qty);
+    let price = toAmount(it.price);
+    // Banyak struk hanya mencetak qty kalau lebih dari 1 ("3 @ 3,190"). Barang tanpa qty tercetak
+    // dianggap dibeli 1, dengan harga satuan = jumlah. Kalau harga satuan tercetak dan berbeda
+    // dari jumlah, qty pasti bukan 1, jadi dibiarkan kosong (tidak ditebak).
+    if (type === 'item' && qty === null && lineTotal !== null && (price === null || price === lineTotal)) {
+      qty = 1;
+      price = lineTotal;
+    }
     return {
       type,
       name: String(it.name ?? '').trim() || defaultName,
-      qty: toQty(it.qty),
-      price: toAmount(it.price),
+      qty,
+      price,
       line_total: lineTotal,
     };
   });
