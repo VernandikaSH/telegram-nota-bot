@@ -6,6 +6,7 @@ const TelegramBot = require('node-telegram-bot-api');
 const { handlePhoto } = require('./handlers/photoHandler');
 const { handleCallback } = require('./handlers/callbackHandler');
 const { handleEditReply } = require('./handlers/editHandler');
+const { cleanupExpiredEditSessions } = require('./handlers/editPrompt');
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const WEBHOOK_URL = process.env.WEBHOOK_URL; // kosongkan untuk mode polling (lokal)
@@ -80,6 +81,21 @@ bot.on('polling_error', (err) => {
 bot.on('webhook_error', (err) => {
   console.error('Webhook error:', err.message);
 });
+
+// ==== Bersihkan pertanyaan edit yang tidak dijawab (> 60 menit) ====
+const CLEANUP_INTERVAL_MS = 15 * 60 * 1000;
+
+async function runEditSessionCleanup() {
+  try {
+    const removed = await cleanupExpiredEditSessions(bot);
+    if (removed > 0) console.log(`🧹 ${removed} sesi edit kedaluwarsa dibersihkan`);
+  } catch (err) {
+    console.error('Gagal membersihkan sesi edit:', err.message);
+  }
+}
+
+runEditSessionCleanup();
+setInterval(runEditSessionCleanup, CLEANUP_INTERVAL_MS);
 
 // Amankan server dari crash jika ada error jaringan tak terduga dari API Telegram
 process.on('uncaughtException', (err) => {

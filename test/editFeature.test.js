@@ -29,11 +29,40 @@ db.startEditSession = async (userId, transactionId, field, summaryMessageId, pro
     field,
     summary_message_id: summaryMessageId,
     prompt_message_id: promptMessageId,
+    created_at: new Date().toISOString(),
   });
 };
 db.getEditSession = async (userId) => store.sessions.get(String(userId)) ?? null;
 db.clearEditSession = async (userId) => {
   store.sessions.delete(String(userId));
+};
+db.updateTransactionStatus = async (id, status, extraFields = {}) => {
+  const tx = store.tx.get(id);
+  Object.assign(tx, extraFields, { status });
+  return { ...tx };
+};
+/** Hapus sesi yang cocok dengan `match`, kembalikan yang terhapus (seperti .delete().select()) */
+const deleteSessionsWhere = (match) => {
+  const removed = [...store.sessions.values()].filter(match);
+  removed.forEach((s) => store.sessions.delete(s.telegram_user_id));
+  return removed;
+};
+db.deleteEditSessionsForTransaction = async (transactionId) => {
+  if (store.failNextClose) {
+    store.failNextClose = false;
+    throw new Error('supabase down');
+  }
+  return deleteSessionsWhere((s) => s.transaction_id === transactionId);
+};
+db.deleteExpiredEditSessions = async (cutoff) =>
+  deleteSessionsWhere((s) => Date.parse(s.created_at) < cutoff.getTime());
+
+// ===== Google Sheets palsu =====
+// Diganti SEBELUM callbackHandler di-require, alasannya sama dengan Supabase palsu di atas.
+const sheetsModule = require('../src/sheets/appendToSheet');
+sheetsModule.appendToSheet = async () => {
+  store.sheetWrites = (store.sheetWrites || 0) + 1;
+  return { startRow: 10 };
 };
 
 const { parseEditValue, handleEditReply } = require('../src/handlers/editHandler');
@@ -194,7 +223,7 @@ test('Alur edit total: Edit → Total → ketik salah → ketik benar → ringka
 
   // 2. Pilih 💰 Total → sesi tercatat, bot bertanya dengan force_reply
   await handleCallback(bot, callback('edit_field:1:total'));
-  const { prompt_message_id: promptId, ...session } = store.sessions.get(String(USER_ID));
+  const { prompt_message_id: promptId, created_at: _createdAt, ...session } = store.sessions.get(String(USER_ID));
   assert.deepEqual(session, {
     telegram_user_id: String(USER_ID),
     transaction_id: 1,
@@ -558,6 +587,124 @@ test('Gagal mencatat sesi → pertanyaan yang baru dikirim ikut dihapus', async 
   assert.equal(bot.calls.filter((c) => c.name === 'deleteMessage').length, 1); // ...lalu dihapus lagi
   assert.equal(store.sessions.has(String(USER_ID)), false);
   assert.match(bot.calls.at(-1).args[1].text, /Gagal memproses edit/);
+});
+
+// ===================================================================
+// ===== Sesi edit terbengkalai =====
+// ===================================================================
+
+const { isSessionExpired, cleanupExpiredEditSessions } = require('../src/handlers/editPrompt');
+
+const minutesAgo = (m) => new Date(Date.now() - m * 60 * 1000).toISOString();
+
+test('Jawaban untuk pertanyaan yang sudah > 60 menit → tidak dipakai, sesi & pertanyaan dihapus', async () => {
+  seedTx({ validation_status: 'ok', total: 5000 });
+  const bot = makeFakeBot();
+  await handleCallback(bot, callback('edit_field:1:total'));
+  const session = store.sessions.get(String(USER_ID));
+  session.created_at = minutesAgo(61);
+
+  await handleEditReply(bot, textMsg('halo'));
+  assert.equal(store.tx.get(1).total, 5000);
+  assert.equal(store.sessions.has(String(USER_ID)), false);
+  assert.deepEqual(bot.calls.find((c) => c.name === 'deleteMessage').args, [CHAT_ID, session.prompt_message_id]);
+  assert.match(bot.sent().at(-1).args[1], /sudah lewat 60 menit/);
+
+  // Ketikan berikutnya diabaikan seperti biasa (tidak ada balasan lagi)
+  const before = bot.calls.length;
+  await handleEditReply(bot, textMsg('halo lagi'));
+  assert.equal(bot.calls.length, before);
+});
+
+test('Sesi 59 menit masih berlaku', async () => {
+  seedTx({ validation_status: 'ok', total: 5000 });
+  const bot = makeFakeBot();
+  await handleCallback(bot, callback('edit_field:1:total'));
+  store.sessions.get(String(USER_ID)).created_at = minutesAgo(59);
+
+  await handleEditReply(bot, textMsg('9000'));
+  assert.equal(store.tx.get(1).total, 9000);
+});
+
+test('Tombol yang sama ditekan setelah sesi kedaluwarsa → pertanyaan baru dikirim', async () => {
+  seedTx();
+  const bot = makeFakeBot();
+  await handleCallback(bot, callback('edit_field:1:total'));
+  const oldSession = store.sessions.get(String(USER_ID));
+  oldSession.created_at = minutesAgo(61);
+
+  await handleCallback(bot, callback('edit_field:1:total'));
+  assert.equal(bot.sent().length, 2);
+  assert.deepEqual(bot.calls.find((c) => c.name === 'deleteMessage').args, [CHAT_ID, oldSession.prompt_message_id]);
+  assert.equal(isSessionExpired(store.sessions.get(String(USER_ID))), false);
+});
+
+test('Batal saat pertanyaan edit masih terbuka → sesi & pertanyaan ikut ditutup', async () => {
+  seedTx();
+  const bot = makeFakeBot();
+  await handleCallback(bot, callback('edit_field:1:store_name'));
+  const promptId = store.sessions.get(String(USER_ID)).prompt_message_id;
+
+  await handleCallback(bot, callback('cancel:1'));
+  assert.equal(store.tx.get(1).status, 'cancelled');
+  assert.equal(store.sessions.has(String(USER_ID)), false);
+  assert.deepEqual(bot.calls.find((c) => c.name === 'deleteMessage').args, [CHAT_ID, promptId]);
+});
+
+test('Simpan saat pertanyaan edit masih terbuka → tersimpan, sesi & pertanyaan ditutup', async () => {
+  seedTx({ validation_status: 'ok', total: 5000 });
+  store.sheetWrites = 0;
+  const bot = makeFakeBot();
+  await handleCallback(bot, callback('edit_field:1:total'));
+
+  await handleCallback(bot, callback('confirm:1'));
+  assert.equal(store.sheetWrites, 1);
+  assert.equal(store.tx.get(1).status, 'confirmed');
+  assert.equal(store.tx.get(1).sheet_row, 10);
+  assert.equal(store.sessions.has(String(USER_ID)), false);
+  assert.equal(bot.calls.filter((c) => c.name === 'deleteMessage').length, 1);
+  assert.match(bot.calls.at(-1).args[1].text, /Tersimpan/);
+});
+
+test('Gagal menutup sesi saat Simpan → Simpan tetap sukses (tidak ada peringatan palsu)', async () => {
+  seedTx({ validation_status: 'ok', total: 5000 });
+  const bot = makeFakeBot();
+  store.failNextClose = true;
+  const originalError = console.error;
+  const logs = [];
+  console.error = (line) => logs.push(String(line));
+  try {
+    await handleCallback(bot, callback('confirm:1'));
+  } finally {
+    console.error = originalError;
+  }
+  assert.equal(store.tx.get(1).status, 'confirmed');
+  assert.match(bot.calls.at(-1).args[1].text, /Tersimpan/);
+  assert.match(logs[0], /close_edit_sessions/);
+});
+
+test('Pembersihan berkala: hanya sesi > 60 menit yang dihapus, pertanyaannya ikut dihapus', async () => {
+  seedTx();
+  store.sessions.set('7', {
+    telegram_user_id: '7', transaction_id: 1, field: 'total', prompt_message_id: 70, created_at: minutesAgo(90),
+  });
+  store.sessions.set('8', {
+    telegram_user_id: '8', transaction_id: 1, field: 'total', prompt_message_id: 80, created_at: minutesAgo(10),
+  });
+  const bot = makeFakeBot();
+
+  const removed = await cleanupExpiredEditSessions(bot);
+  assert.equal(removed, 1);
+  assert.deepEqual([...store.sessions.keys()], ['8']);
+  // Di chat pribadi, id chat = id user
+  assert.deepEqual(bot.calls.map((c) => [c.name, ...c.args]), [['deleteMessage', '7', 70]]);
+});
+
+test('isSessionExpired: created_at kosong/aneh dianggap belum kedaluwarsa', () => {
+  assert.equal(isSessionExpired({ created_at: null }), false);
+  assert.equal(isSessionExpired({ created_at: 'bukan tanggal' }), false);
+  assert.equal(isSessionExpired(null), false);
+  assert.equal(isSessionExpired({ created_at: minutesAgo(61) }), true);
 });
 
 test('Hapus item: konfirmasi dulu, lalu ringkasan di pesan yang sama diperbarui', async () => {

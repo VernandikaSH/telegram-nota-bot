@@ -2,7 +2,14 @@ const {
   getTransactionById,
   updateTransactionStatus,
 } = require('../db/supabaseClient');
-const { openEditPrompt } = require('./editPrompt');
+const { openEditPrompt, closeEditSessionsForTransaction } = require('./editPrompt');
+
+/** Tutup pertanyaan edit yang masih terbuka. Gagal di sini tidak boleh mengganggu Simpan/Batal. */
+function closeSessionsQuietly(bot, chatId, transactionId) {
+  return closeEditSessionsForTransaction(bot, chatId, transactionId).catch((err) =>
+    logError('handleCallback', 'close_edit_sessions', 'DB_ERROR', err)
+  );
+}
 const { appendToSheet } = require('../sheets/appendToSheet');
 const { logError, formatRupiah, buildKeyboard } = require('./photoHandler');
 const { EDIT_FIELDS, buildEditMenuKeyboard, promptText } = require('./editHandler');
@@ -96,6 +103,7 @@ async function handleCallback(bot, callbackQuery) {
         validation_status: validationStatus,
         sheet_row: startRow, // persiapan sinkron Sheets ↔ Supabase nanti
       });
+      await closeSessionsQuietly(bot, chatId, transactionId);
 
       stage = 'reply';
       // Tanpa parse_mode: message.text sudah teks polos, dikirim ulang sebagai Markdown bisa gagal
@@ -107,6 +115,7 @@ async function handleCallback(bot, callbackQuery) {
     } else if (action === 'cancel') {
       stage = 'db_update';
       await updateTransactionStatus(transactionId, 'cancelled');
+      await closeSessionsQuietly(bot, chatId, transactionId);
 
       stage = 'reply';
       await bot.editMessageText(`${callbackQuery.message.text}\n\n❌ Dibatalkan`, {

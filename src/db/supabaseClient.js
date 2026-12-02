@@ -128,6 +128,35 @@ async function clearEditSession(telegramUserId) {
   if (error) throw error;
 }
 
+/**
+ * Hapus semua sesi edit untuk satu transaksi (dipakai saat Simpan/Batal).
+ * @returns {Promise<object[]>} sesi yang terhapus, supaya pertanyaannya bisa dihapus dari chat
+ */
+async function deleteEditSessionsForTransaction(transactionId) {
+  const { data, error } = await supabase
+    .from('edit_sessions')
+    .delete()
+    .eq('transaction_id', transactionId)
+    .select();
+  if (error) throw error;
+  return data || [];
+}
+
+/**
+ * Hapus sesi edit yang dibuat sebelum `cutoff`.
+ * @param {Date} cutoff
+ * @returns {Promise<object[]>} sesi yang terhapus
+ */
+async function deleteExpiredEditSessions(cutoff) {
+  const { data, error } = await supabase
+    .from('edit_sessions')
+    .delete()
+    .lt('created_at', cutoff.toISOString())
+    .select();
+  if (error) throw error;
+  return data || [];
+}
+
 module.exports = {
   supabase,
   createPendingTransaction,
@@ -137,4 +166,6 @@ module.exports = {
   startEditSession,
   getEditSession,
   clearEditSession,
+  deleteEditSessionsForTransaction,
+  deleteExpiredEditSessions,
 };

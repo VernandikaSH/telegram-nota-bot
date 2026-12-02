@@ -7,6 +7,7 @@ const {
 const { buildSummaryText, buildKeyboard, logError, formatRupiah } = require('./photoHandler');
 const { parseRupiah, parseDate } = require('../validation/parseInput');
 const { isItemField, applyItemEdit } = require('./itemEditHandler');
+const { isSessionExpired, EDIT_SESSION_TTL_MS } = require('./editPrompt');
 
 const MAX_STORE_NAME = 100;
 const MAX_NOTE = 500;
@@ -99,6 +100,21 @@ async function handleEditReply(bot, msg) {
   try {
     const session = await getEditSession(userId);
     if (!session) return; // tidak sedang mengedit → abaikan, sama seperti sebelumnya
+
+    // Pertanyaan yang sudah lama tidak dijawab: jangan anggap ketikan ini sebagai jawabannya
+    if (isSessionExpired(session)) {
+      stage = 'db_update';
+      await clearEditSession(userId);
+      if (session.prompt_message_id) {
+        await bot.deleteMessage(chatId, session.prompt_message_id).catch(() => {});
+      }
+      await bot.sendMessage(
+        chatId,
+        `⌛ Pertanyaan edit sebelumnya sudah lewat ${EDIT_SESSION_TTL_MS / 60000} menit, jadi dibatalkan. ` +
+          'Tekan ✏️ Edit lagi kalau masih ingin mengubah.'
+      );
+      return;
+    }
 
     if (/^batal$/i.test(text.trim())) {
       stage = 'db_update';
